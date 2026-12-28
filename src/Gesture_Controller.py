@@ -4,7 +4,9 @@
 
 # Imports
 
+import base64
 import os
+import threading
 import time
 import urllib.request
 import cv2
@@ -19,6 +21,7 @@ from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 import screen_brightness_control as sbcontrol
 
 pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0
 HAS_MP_SOLUTIONS = hasattr(mp, "solutions")
 if HAS_MP_SOLUTIONS:
     from google.protobuf.json_format import MessageToDict
@@ -58,6 +61,7 @@ class Gest(IntEnum):
     MID = 4
     LAST3 = 7
     INDEX = 8
+    OK_RELOAD = 9
     FIRST2 = 12
     LAST4 = 15
     THUMB = 16    
@@ -167,35 +171,26 @@ class HandRecog:
         """
         return abs(self.hand_result.landmark[point[0]].z - self.hand_result.landmark[point[1]].z)
     
-    # Function to find Gesture Encoding using current finger_state.
-    # Finger_state: 1 if finger is open, else 0
+    # Rotation-invariant Finger_state: 1 if finger is open, else 0
     def set_finger_state(self):
         """
-        set 'finger' by computing ratio of distance between finger tip 
-        , middle knuckle, base knuckle.
-
-        Returns
-        -------
-        None
+        Determines open/closed state for index, middle, ring, and pinky
+        using rotation-invariant wrist-to-tip vs wrist-to-PIP distance ratios.
         """
         if self.hand_result == None:
             return
 
-        points = [[8,5,0],[12,9,0],[16,13,0],[20,17,0]]
+        # [tip, pip, mcp]
+        fingers = [[8, 6, 5], [12, 10, 9], [16, 14, 13], [20, 18, 17]]
         self.finger = 0
-        self.finger = self.finger | 0 #thumb
-        for idx,point in enumerate(points):
-            
-            dist = self.get_signed_dist(point[:2])
-            dist2 = self.get_signed_dist(point[1:])
-            
-            try:
-                ratio = round(dist/dist2,1)
-            except:
-                ratio = round(dist/0.01,1)
+        for tip, pip, mcp in fingers:
+            tip_wrist = self.get_dist([tip, 0])
+            pip_wrist = self.get_dist([pip, 0])
+            tip_mcp = self.get_dist([tip, mcp])
+            pip_mcp = self.get_dist([pip, mcp])
 
             self.finger = self.finger << 1
-            if ratio > 0.5 :
+            if tip_wrist > pip_wrist * 1.10 and tip_mcp > pip_mcp * 1.20:
                 self.finger = self.finger | 1
     
 
@@ -205,16 +200,12 @@ class HandRecog:
         returns int representing gesture corresponding to Enum 'Gest'.
         sets 'frame_count', 'ori_gesture', 'prev_gesture', 
         handles fluctations due to noise.
-        
-        Returns
-        -------
-        int
         """
         if self.hand_result == None:
             return Gest.PALM
 
         current_gesture = Gest.PALM
-        if self.finger in [Gest.LAST3,Gest.LAST4] and self.get_dist([8,4]) < 0.05:
+        if (self.finger & 6) == 6 and self.get_dist([8, 4]) < 0.06:
             if self.hand_label == HLabel.MINOR :
                 current_gesture = Gest.PINCH_MINOR
             else:
@@ -223,15 +214,12 @@ class HandRecog:
         elif Gest.FIRST2 == self.finger :
             point = [[8,12],[5,9]]
             dist1 = self.get_dist(point[0])
-            dist2 = self.get_dist(point[1])
+            dist2 = max(self.get_dist(point[1]), 1e-4)
             ratio = dist1/dist2
-            if ratio > 1.5:
+            if ratio > 1.25:
                 current_gesture = Gest.V_GEST
             else:
-                if self.get_dz([8,12]) < 0.1:
-                    current_gesture =  Gest.TWO_FINGER_CLOSED
-                else:
-                    current_gesture =  Gest.MID
+                current_gesture = Gest.TWO_FINGER_CLOSED
             
         else:
             current_gesture =  self.finger
@@ -243,7 +231,7 @@ class HandRecog:
 
         self.prev_gesture = current_gesture
 
-        if self.frame_count > 4 :
+        if self.frame_count > 2 :
             self.ori_gesture = current_gesture
         return self.ori_gesture
 
@@ -305,8 +293,38 @@ class Controller:
     pinchlv = 0
     framecount = 0
     prev_hand = None
-    pinch_threshold = 0.3
+    last_aim_pos = None
+    pinch_threshold = 0.2
+    pinch_last_x = 0.0
+    pinch_last_y = 0.0
+    pinch_axis = None
+    _last_pinch_exec_ts = 0.0
+    last_vol_pct = None
+    last_bright_pct = None
     _volume_endpoint = None
+    ok_hold_frames = 0
+    reload_triggered = False
+    last_reload_time = 0.0
+    reload_cooldown = 2.5
+    ok_move_tolerance = 0.25
+    on_reload_callback = None
+
+    # Compact inner active-zone so comfortable wrist movement reaches 100% of monitor
+    FRAME_X_MIN = 0.25
+    FRAME_X_MAX = 0.75
+    FRAME_Y_MIN = 0.28
+    FRAME_Y_MAX = 0.68
+
+    def release_active_inputs():
+        """Releases any held mouse buttons and clears transient gesture state."""
+        if Controller.grabflag:
+            Controller.grabflag = False
+            pyautogui.mouseUp(button="left")
+        Controller.pinchmajorflag = False
+        Controller.pinchminorflag = False
+        Controller.ok_hold_frames = 0
+        Controller.reload_triggered = False
+        Controller.prev_hand = None
     
     def getpinchylv(hand_result):
         """returns distance beween starting pinch y coord and current hand position y coord."""
@@ -323,13 +341,9 @@ class Controller:
         try:
             raw_brightness = sbcontrol.get_brightness(display=0)
             current_pct = raw_brightness[0] if isinstance(raw_brightness, list) else raw_brightness
-            currentBrightnessLv = current_pct / 100.0
-            currentBrightnessLv += Controller.pinchlv / 50.0
-            if currentBrightnessLv > 1.0:
-                currentBrightnessLv = 1.0
-            elif currentBrightnessLv < 0.0:
-                currentBrightnessLv = 0.0
-            sbcontrol.fade_brightness(int(100 * currentBrightnessLv), start=current_pct)
+            new_pct = max(0, min(100, int(round(current_pct + Controller.pinchlv * 2.5))))
+            sbcontrol.set_brightness(new_pct, display=0)
+            Controller.last_bright_pct = new_pct
         except Exception as exc:
             print(f"Brightness control unavailable: {exc}")
     
@@ -344,12 +358,9 @@ class Controller:
                 Controller._volume_endpoint = cast(interface, POINTER(IAudioEndpointVolume))
         volume = Controller._volume_endpoint
         currentVolumeLv = volume.GetMasterVolumeLevelScalar()
-        currentVolumeLv += Controller.pinchlv/50.0
-        if currentVolumeLv > 1.0:
-            currentVolumeLv = 1.0
-        elif currentVolumeLv < 0.0:
-            currentVolumeLv = 0.0
+        currentVolumeLv = max(0.0, min(1.0, currentVolumeLv + Controller.pinchlv / 40.0))
         volume.SetMasterVolumeLevelScalar(currentVolumeLv, None)
+        Controller.last_vol_pct = int(round(currentVolumeLv * 100))
     
     def scrollVertical():
         """scrolls on screen vertically."""
@@ -364,108 +375,110 @@ class Controller:
         pyautogui.keyUp('ctrl')
         pyautogui.keyUp('shift')
 
-    # Locate Hand to get Cursor Position
-    # Stabilize cursor by Dampening
+    # Locate Palm Center to get Cursor Position across the entire monitor
+    # Stabilize cursor with adaptive EMA smoothing
     def get_position(hand_result):
         """
-        returns coordinates of current hand position.
-
-        Locates hand to get cursor position also stabilize cursor by 
-        dampening jerky motion of hand.
-
-        Returns
-        -------
-        tuple(float, float)
+        Maps a comfortable inner camera active-zone linearly across the entire
+        monitor using the rigid 4-point palm centroid (0, 5, 9, 17) and adaptive
+        EMA smoothing so corners are reachable and clicks don't drift.
         """
-        point = 9
-        position = [hand_result.landmark[point].x ,hand_result.landmark[point].y]
-        sx,sy = pyautogui.size()
-        x_old,y_old = pyautogui.position()
-        x = int(position[0]*sx)
-        y = int(position[1]*sy)
+        lms = hand_result.landmark
+        palm_x = (lms[0].x + lms[5].x + lms[9].x + lms[17].x) * 0.25
+        palm_y = (lms[0].y + lms[5].y + lms[9].y + lms[17].y) * 0.25
+
+        norm_x = (palm_x - Controller.FRAME_X_MIN) / (Controller.FRAME_X_MAX - Controller.FRAME_X_MIN)
+        norm_y = (palm_y - Controller.FRAME_Y_MIN) / (Controller.FRAME_Y_MAX - Controller.FRAME_Y_MIN)
+        norm_x = max(0.0, min(1.0, norm_x))
+        norm_y = max(0.0, min(1.0, norm_y))
+
+        # Snap cleanly to monitor edges
+        if norm_x <= 0.02:
+            norm_x = 0.0
+        elif norm_x >= 0.98:
+            norm_x = 1.0
+        if norm_y <= 0.02:
+            norm_y = 0.0
+        elif norm_y >= 0.98:
+            norm_y = 1.0
+
+        sx, sy = pyautogui.size()
+        target_x = norm_x * (sx - 1)
+        target_y = norm_y * (sy - 1)
+
         if Controller.prev_hand is None:
-            Controller.prev_hand = x,y
-        delta_x = x - Controller.prev_hand[0]
-        delta_y = y - Controller.prev_hand[1]
+            Controller.prev_hand = [target_x, target_y]
+            return (int(target_x), int(target_y))
 
-        distsq = delta_x**2 + delta_y**2
-        ratio = 1
-        Controller.prev_hand = [x,y]
+        prev_x, prev_y = Controller.prev_hand
+        dist = math.hypot(target_x - prev_x, target_y - prev_y)
+        at_edge = norm_x in (0.0, 1.0) or norm_y in (0.0, 1.0)
 
-        if distsq <= 25:
-            ratio = 0
-        elif distsq <= 900:
-            ratio = 0.07 * (distsq ** (1/2))
-        else:
-            ratio = 2.1
-        x, y = x_old + delta_x * ratio, y_old + delta_y * ratio
-        x = max(0, min(sx - 1, x))
-        y = max(0, min(sy - 1, y))
-        return (x, y)
+        # Deadband to keep cursor rock-steady on small buttons (bypassed at screen edges)
+        if dist < 2.5 and not at_edge:
+            return (int(prev_x), int(prev_y))
+
+        # Adaptive EMA: smooth on slow precision aiming, fast on big jumps / edges
+        alpha = 1.0 if at_edge else (0.32 if dist < 25.0 else (0.58 if dist < 90.0 else 0.84))
+        smooth_x = prev_x + alpha * (target_x - prev_x)
+        smooth_y = prev_y + alpha * (target_y - prev_y)
+        smooth_x = max(0.0, min(sx - 1, smooth_x))
+        smooth_y = max(0.0, min(sy - 1, smooth_y))
+        Controller.prev_hand = [smooth_x, smooth_y]
+        return (int(smooth_x), int(smooth_y))
 
     def pinch_control_init(hand_result):
         """Initializes attributes for pinch gesture."""
         Controller.pinchstartxcoord = hand_result.landmark[8].x
         Controller.pinchstartycoord = hand_result.landmark[8].y
+        Controller.pinch_last_x = 0.0
+        Controller.pinch_last_y = 0.0
+        Controller.pinch_axis = None
         Controller.pinchlv = 0
         Controller.prevpinchlv = 0
         Controller.framecount = 0
+        Controller.ok_hold_frames = 0
+        Controller.reload_triggered = False
 
-    # Hold final position for 5 frames to change status
     def pinch_control(hand_result, controlHorizontal, controlVertical):
         """
-        calls 'controlHorizontal' or 'controlVertical' based on pinch flags, 
-        'framecount' and sets 'pinchlv'.
-
-        Parameters
-        ----------
-        hand_result : Object
-            Landmarks obtained from mediapipe.
-        controlHorizontal : callback function assosiated with horizontal
-            pinch gesture.
-        controlVertical : callback function assosiated with vertical
-            pinch gesture. 
-        
-        Returns
-        -------
-        None
+        Continuous incremental pinch slider:
+        Vertical movement -> Volume (or vertical scroll),
+        Horizontal movement -> Brightness (or horizontal scroll).
         """
-        if Controller.framecount == 5:
-            Controller.framecount = 0
-            Controller.pinchlv = Controller.prevpinchlv
+        lvx = Controller.getpinchxlv(hand_result)
+        lvy = Controller.getpinchylv(hand_result)
+        now = time.monotonic()
 
-            if Controller.pinchdirectionflag == True:
-                controlHorizontal() #x
-
-            elif Controller.pinchdirectionflag == False:
-                controlVertical() #y
-
-        lvx =  Controller.getpinchxlv(hand_result)
-        lvy =  Controller.getpinchylv(hand_result)
-            
-        if abs(lvy) > abs(lvx) and abs(lvy) > Controller.pinch_threshold:
-            Controller.pinchdirectionflag = False
-            if abs(Controller.prevpinchlv - lvy) < Controller.pinch_threshold:
-                Controller.framecount += 1
+        # Lock onto dominant axis after crossing initial deadzone
+        if Controller.pinch_axis is None:
+            if abs(lvy) > Controller.pinch_threshold and abs(lvy) >= abs(lvx):
+                Controller.pinch_axis = 'y'
+            elif abs(lvx) > Controller.pinch_threshold:
+                Controller.pinch_axis = 'x'
             else:
-                Controller.prevpinchlv = lvy
-                Controller.framecount = 0
+                return None
 
-        elif abs(lvx) > Controller.pinch_threshold:
-            Controller.pinchdirectionflag = True
-            if abs(Controller.prevpinchlv - lvx) < Controller.pinch_threshold:
-                Controller.framecount += 1
-            else:
-                Controller.prevpinchlv = lvx
-                Controller.framecount = 0
+        if Controller.pinch_axis == 'y':
+            delta = lvy - Controller.pinch_last_y
+            if abs(delta) >= 0.15 and (now - Controller._last_pinch_exec_ts) >= 0.06:
+                Controller.pinchlv = delta * 3.0
+                Controller.pinch_last_y = lvy
+                Controller._last_pinch_exec_ts = now
+                controlVertical()
+        elif Controller.pinch_axis == 'x':
+            delta = lvx - Controller.pinch_last_x
+            if abs(delta) >= 0.15 and (now - Controller._last_pinch_exec_ts) >= 0.08:
+                Controller.pinchlv = delta * 3.0
+                Controller.pinch_last_x = lvx
+                Controller._last_pinch_exec_ts = now
+                controlHorizontal()
+        return None
 
-    def handle_controls(gesture, hand_result):  
-        """Impliments all gesture functionality."""      
+    def handle_controls(gesture, hand_result, is_clicking_transition=False):  
+        """Impliments all gesture functionality with cursor freeze during clicks."""      
         if hand_result is None:
             return
-        x,y = None,None
-        if gesture != Gest.PALM :
-            x,y = Controller.get_position(hand_result)
         
         # flag reset
         if gesture != Gest.FIST and Controller.grabflag:
@@ -478,40 +491,67 @@ class Controller:
         if gesture != Gest.PINCH_MINOR and Controller.pinchminorflag:
             Controller.pinchminorflag = False
 
+        if gesture != Gest.OK_RELOAD and Controller.reload_triggered:
+            Controller.reload_triggered = False
+
         # implementation
         if gesture == Gest.V_GEST:
             Controller.flag = True
-            pyautogui.moveTo(x, y, duration = 0)
+            if not is_clicking_transition:
+                x, y = Controller.get_position(hand_result)
+                Controller.last_aim_pos = (x, y)
+                pyautogui.moveTo(x, y, duration = 0)
 
         elif gesture == Gest.FIST:
+            x, y = Controller.get_position(hand_result)
+            Controller.last_aim_pos = (x, y)
             if not Controller.grabflag : 
                 Controller.grabflag = True
                 pyautogui.mouseDown(button = "left")
             pyautogui.moveTo(x, y, duration = 0)
 
         elif gesture == Gest.MID and Controller.flag:
-            pyautogui.click()
+            if Controller.last_aim_pos is not None:
+                pyautogui.click(x=Controller.last_aim_pos[0], y=Controller.last_aim_pos[1])
+            else:
+                pyautogui.click()
             Controller.flag = False
 
         elif gesture == Gest.INDEX and Controller.flag:
-            pyautogui.click(button='right')
+            if Controller.last_aim_pos is not None:
+                pyautogui.click(x=Controller.last_aim_pos[0], y=Controller.last_aim_pos[1], button='right')
+            else:
+                pyautogui.click(button='right')
             Controller.flag = False
 
         elif gesture == Gest.TWO_FINGER_CLOSED and Controller.flag:
-            pyautogui.doubleClick()
+            if Controller.last_aim_pos is not None:
+                pyautogui.doubleClick(x=Controller.last_aim_pos[0], y=Controller.last_aim_pos[1])
+            else:
+                pyautogui.doubleClick()
             Controller.flag = False
+
+        elif gesture == Gest.OK_RELOAD:
+            now = time.monotonic()
+            if not Controller.reload_triggered and (now - Controller.last_reload_time) >= Controller.reload_cooldown:
+                Controller.reload_triggered = True
+                Controller.last_reload_time = now
+                pyautogui.hotkey('ctrl', 'r')
+                if Controller.on_reload_callback is not None:
+                    Controller.on_reload_callback()
 
         elif gesture == Gest.PINCH_MINOR:
             if Controller.pinchminorflag == False:
                 Controller.pinch_control_init(hand_result)
                 Controller.pinchminorflag = True
-            Controller.pinch_control(hand_result,Controller.scrollHorizontal, Controller.scrollVertical)
+            Controller.pinch_control(hand_result, Controller.scrollHorizontal, Controller.scrollVertical)
         
         elif gesture == Gest.PINCH_MAJOR:
             if Controller.pinchmajorflag == False:
                 Controller.pinch_control_init(hand_result)
                 Controller.pinchmajorflag = True
-            Controller.pinch_control(hand_result,Controller.changesystembrightness, Controller.changesystemvolume)
+            Controller.pinch_control(hand_result, Controller.changesystembrightness, Controller.changesystemvolume)
+        return gesture
         
 '''
 ----------------------------------------  Main Class  ----------------------------------------
@@ -527,6 +567,9 @@ def _open_camera():
             if not cap.isOpened():
                 cap.release()
                 continue
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+            cap.set(cv2.CAP_PROP_FPS, 30)
             for _ in range(3):
                 ok, frame = cap.read()
                 if ok and frame is not None:
@@ -541,8 +584,9 @@ GESTURE_GUIDE = [
     (Gest.INDEX, "Index Up (from V)", "Right Click"),
     (Gest.TWO_FINGER_CLOSED, "2 Fingers Closed", "Double Click"),
     (Gest.FIST, "Closed Fist", "Drag & Drop"),
-    (Gest.PINCH_MINOR, "Left Pinch + Move", "Scroll V / H"),
-    (Gest.PINCH_MAJOR, "Right Pinch + Move", "Volume / Bright"),
+    (Gest.OK_RELOAD, "Index+Pinky (Rock)", "Reload (Ctrl+R)"),
+    (Gest.PINCH_MINOR, "2-Hand Left Pinch", "Scroll V / H"),
+    (Gest.PINCH_MAJOR, "Pinch + Move (Y/X)", "Volume / Bright"),
     (Gest.PALM, "Open Palm", "Neutral / Pause"),
 ]
 
@@ -551,25 +595,6 @@ class GestureController:
     """
     Handles camera, obtain landmarks from mediapipe, entry point
     for whole program.
-
-    Attributes
-    ----------
-    gc_mode : int
-        indicates weather gesture controller is running or not,
-        1 if running, otherwise 0.
-    cap : Object
-        object obtained from cv2, for capturing video frame.
-    CAM_HEIGHT : int
-        highet in pixels of obtained frame from camera.
-    CAM_WIDTH : int
-        width in pixels of obtained frame from camera.
-    hr_major : Object of 'HandRecog'
-        object representing major hand.
-    hr_minor : Object of 'HandRecog'
-        object representing minor hand.
-    dom_hand : bool
-        True if right hand is domaniant hand, otherwise False.
-        default True.
     """
     gc_mode = 0
     cap = None
@@ -579,8 +604,19 @@ class GestureController:
     hr_minor = None # Left hand by default
     dom_hand = True
 
-    def __init__(self):
+    _live_lock = threading.Lock()
+    _last_jpeg_pub = 0.0
+    latest_jpeg_b64 = None
+    latest_status = "Idle"
+    latest_gesture = None
+    latest_action = "None"
+    latest_armed = False
+
+    def __init__(self, session_manager=None, show_window=True):
         """Initilaizes attributes."""
+        self.session_manager = session_manager
+        self.show_window = show_window
+        Controller.on_reload_callback = session_manager.record_reload if session_manager is not None else None
         GestureController.cap = _open_camera()
         if GestureController.cap is not None and GestureController.cap.isOpened():
             GestureController.gc_mode = 1
@@ -589,6 +625,76 @@ class GestureController:
         else:
             GestureController.gc_mode = 0
             print("Error: Unable to open any working camera.")
+
+    def get_live_snapshot():
+        with GestureController._live_lock:
+            return {
+                "running": bool(GestureController.gc_mode),
+                "frame_b64": GestureController.latest_jpeg_b64,
+                "status": GestureController.latest_status,
+                "gesture": GestureController.latest_gesture,
+                "action": GestureController.latest_action,
+                "armed": GestureController.latest_armed,
+            }
+
+    def _publish_live_frame(image, status_txt, active_gesture):
+        action_map = {g: act for g, _, act in GESTURE_GUIDE}
+        action_name = action_map.get(active_gesture, "Idle")
+        gest_name = GestureController._gesture_label(active_gesture) if active_gesture is not None else "NONE"
+        now = time.monotonic()
+        b64 = None
+        # Throttle browser JPEG encoding to ~12 FPS so cursor tracking runs at full speed
+        if (now - GestureController._last_jpeg_pub) >= 0.08:
+            GestureController._last_jpeg_pub = now
+            resized = cv2.resize(image, (360, 270))
+            cv2.rectangle(
+                resized,
+                (int(Controller.FRAME_X_MIN * 360), int(Controller.FRAME_Y_MIN * 270)),
+                (int(Controller.FRAME_X_MAX * 360), int(Controller.FRAME_Y_MAX * 270)),
+                (200, 160, 60),
+                1,
+            )
+            if "LOCKED" in status_txt:
+                cv2.rectangle(resized, (0, 0), (359, 269), (0, 0, 255), 5)
+                cv2.rectangle(resized, (0, 0), (360, 30), (0, 0, 180), -1)
+                cv2.putText(resized, status_txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+            elif "Scanning" in status_txt:
+                cv2.rectangle(resized, (0, 0), (359, 269), (255, 190, 40), 3)
+                cv2.putText(resized, status_txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 220, 80), 2)
+            else:
+                cv2.putText(resized, status_txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 255, 130), 2)
+            ok, buf = cv2.imencode('.jpg', resized, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
+            if ok:
+                b64 = base64.b64encode(buf.tobytes()).decode('ascii')
+        with GestureController._live_lock:
+            if b64 is not None:
+                GestureController.latest_jpeg_b64 = b64
+            GestureController.latest_status = status_txt
+            GestureController.latest_gesture = gest_name
+            GestureController.latest_action = action_name
+            GestureController.latest_armed = bool(Controller.flag)
+
+    def _extract_detected_hands(results):
+        detected = []
+        if HAS_MP_SOLUTIONS:
+            if results.multi_hand_landmarks:
+                for idx in range(min(2, len(results.multi_hand_landmarks))):
+                    try:
+                        hdict = MessageToDict(results.multi_handedness[idx])
+                        label = hdict['classification'][0]['label']
+                    except Exception:
+                        label = "Right"
+                    detected.append((label, results.multi_hand_landmarks[idx]))
+        else:
+            if results.hand_landmarks:
+                for idx in range(min(2, len(results.hand_landmarks))):
+                    try:
+                        cat = results.handedness[idx][0]
+                        label = (cat.category_name or cat.display_name or "Right").strip()
+                    except Exception:
+                        label = "Right"
+                    detected.append((label, _LandmarkContainer(results.hand_landmarks[idx])))
+        return detected
     
     def classify_hands(results):
         """
@@ -633,6 +739,29 @@ class GestureController:
         return f"FINGERS({gest_val})"
 
     def _process_gestures(self, results, handmajor, handminor):
+        if self.session_manager is not None:
+            detected = GestureController._extract_detected_hands(results)
+            allowed, auth_idx, auth_msg = self.session_manager.process_frame_hands(detected)
+            if not allowed:
+                Controller.release_active_inputs()
+                return auth_msg, None, None
+
+            # Single hand per locked session: always route through handmajor so Volume & Brightness work
+            label, auth_hand = detected[auth_idx]
+            handmajor.update_hand_result(auth_hand)
+            handmajor.set_finger_state()
+            gest_name = handmajor.get_gesture()
+            transitioning = Controller.flag and handmajor.prev_gesture in (Gest.MID, Gest.INDEX, Gest.TWO_FINGER_CLOSED) and handmajor.frame_count >= 1
+            eff = Controller.handle_controls(gest_name, handmajor.hand_result, transitioning)
+            eff = eff if eff is not None else gest_name
+            extra = ""
+            if eff == Gest.PINCH_MAJOR:
+                if Controller.pinch_axis == 'y' and Controller.last_vol_pct is not None:
+                    extra = f" (Vol {Controller.last_vol_pct}%)"
+                elif Controller.pinch_axis == 'x' and Controller.last_bright_pct is not None:
+                    extra = f" (Bright {Controller.last_bright_pct}%)"
+            return f"Locked({label}): {GestureController._gesture_label(eff)}{extra}", eff, auth_idx
+
         GestureController.classify_hands(results)
         handmajor.update_hand_result(GestureController.hr_major)
         handminor.update_hand_result(GestureController.hr_minor)
@@ -642,17 +771,22 @@ class GestureController:
         gest_name = handminor.get_gesture()
 
         if gest_name == Gest.PINCH_MINOR:
-            Controller.handle_controls(gest_name, handminor.hand_result)
-            return f"Minor: {GestureController._gesture_label(gest_name)}", gest_name
+            eff = Controller.handle_controls(gest_name, handminor.hand_result)
+            eff = eff if eff is not None else gest_name
+            return f"Minor: {GestureController._gesture_label(eff)}", eff, None
         elif GestureController.hr_major is not None:
             gest_name = handmajor.get_gesture()
-            Controller.handle_controls(gest_name, handmajor.hand_result)
-            return f"Major: {GestureController._gesture_label(gest_name)}", gest_name
+            transitioning = Controller.flag and handmajor.prev_gesture in (Gest.MID, Gest.INDEX, Gest.TWO_FINGER_CLOSED) and handmajor.frame_count >= 1
+            eff = Controller.handle_controls(gest_name, handmajor.hand_result, transitioning)
+            eff = eff if eff is not None else gest_name
+            return f"Major: {GestureController._gesture_label(eff)}", eff, None
         elif GestureController.hr_minor is not None:
             # Allow single-hand control even if only the minor/left hand is visible
-            Controller.handle_controls(gest_name, handminor.hand_result)
-            return f"Single: {GestureController._gesture_label(gest_name)}", gest_name
-        return "No Hand", None
+            transitioning = Controller.flag and handminor.prev_gesture in (Gest.MID, Gest.INDEX, Gest.TWO_FINGER_CLOSED) and handminor.frame_count >= 1
+            eff = Controller.handle_controls(gest_name, handminor.hand_result, transitioning)
+            eff = eff if eff is not None else gest_name
+            return f"Single: {GestureController._gesture_label(eff)}", eff, None
+        return "No Hand", None, None
 
     def _render_with_sidebar(image, status_txt, active_gesture):
         """Appends a live Pattern -> Action trainer menu bar to the right of the camera frame."""
@@ -665,6 +799,13 @@ class GestureController:
         else:
             cam_view = image
 
+        cv2.rectangle(
+            cam_view,
+            (int(Controller.FRAME_X_MIN * cam_w), int(Controller.FRAME_Y_MIN * cam_h)),
+            (int(Controller.FRAME_X_MAX * cam_w), int(Controller.FRAME_Y_MAX * cam_h)),
+            (200, 160, 60),
+            1,
+        )
         cv2.putText(cam_view, status_txt, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
 
         panel = np.full((target_h, panel_w, 3), (28, 25, 22), dtype=np.uint8)
@@ -738,26 +879,51 @@ class GestureController:
                         image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
                         if results.multi_hand_landmarks:
-                            status_txt, active_gesture = self._process_gestures(results, handmajor, handminor)
-                            for hand_landmarks in results.multi_hand_landmarks:
+                            status_txt, active_gesture, auth_idx = self._process_gestures(results, handmajor, handminor)
+                            for idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
                                 mp_drawing.draw_landmarks(image, hand_landmarks, mp_hands.HAND_CONNECTIONS)
+                                if self.session_manager is not None and auth_idx is not None and idx != auth_idx:
+                                    h_img, w_img = image.shape[:2]
+                                    lm0 = hand_landmarks.landmark[9]
+                                    cv2.putText(image, "IGNORED", (int(lm0.x * w_img) - 30, int(lm0.y * h_img)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
                         else:
-                            Controller.prev_hand = None
-                            status_txt, active_gesture = "No Hand", None
-                        display_frame = GestureController._render_with_sidebar(image, status_txt, active_gesture)
-                        cv2.imshow('GestureFlow - Gesture Controller', display_frame)
-                        if cv2.waitKey(5) & 0xFF == 13:
-                            break
+                            if self.session_manager is not None:
+                                _, _, status_txt = self.session_manager.process_frame_hands([])
+                            else:
+                                status_txt = "No Hand"
+                            Controller.release_active_inputs()
+                            active_gesture = None
+                        GestureController._publish_live_frame(image, status_txt, active_gesture)
+                        if self.show_window:
+                            display_frame = GestureController._render_with_sidebar(image, status_txt, active_gesture)
+                            cv2.imshow('GestureFlow - Gesture Controller', display_frame)
+                            if cv2.waitKey(1) & 0xFF == 13:
+                                break
             else:
+                latest_result_lock = threading.Lock()
+                latest_result_state = {"result": None, "seq": 0}
+                last_processed_seq = 0
+                status_txt, active_gesture = "No Hand", None
+
+                def _on_live_result(result, output_image, timestamp_ms):
+                    with latest_result_lock:
+                        latest_result_state["result"] = result
+                        latest_result_state["seq"] += 1
+
+                # Keep num_hands=2 so an authorized hand still works even if a second hand enters
+                target_hands = 2
                 options = mp_vision.HandLandmarkerOptions(
                     base_options=mp_tasks.BaseOptions(model_asset_path=_ensure_hand_landmarker_model()),
-                    running_mode=mp_vision.RunningMode.VIDEO,
-                    num_hands=2,
-                    min_hand_detection_confidence=0.5,
-                    min_hand_presence_confidence=0.5,
+                    running_mode=mp_vision.RunningMode.LIVE_STREAM,
+                    num_hands=target_hands,
+                    min_hand_detection_confidence=0.45,
+                    min_hand_presence_confidence=0.45,
                     min_tracking_confidence=0.5,
+                    result_callback=_on_live_result,
                 )
                 last_timestamp_ms = 0
+                last_infer_ts = 0.0
+                auth_idx = None
                 with mp_vision.HandLandmarker.create_from_options(options) as landmarker:
                     while GestureController.cap.isOpened() and GestureController.gc_mode:
                         success, image = GestureController.cap.read()
@@ -766,36 +932,79 @@ class GestureController:
                             print("Ignoring empty camera frame.")
                             continue
 
-                        rgb_image = cv2.cvtColor(cv2.flip(image, 1), cv2.COLOR_BGR2RGB)
-                        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
-                        now_ms = int(time.monotonic() * 1000)
-                        timestamp_ms = max(last_timestamp_ms + 1, now_ms)
-                        last_timestamp_ms = timestamp_ms
+                        flipped = cv2.flip(image, 1)
+                        now_mono = time.monotonic()
+                        # Keep camera drained at 30 FPS; run MediaPipe at 480x360 for crisp landmarks
+                        if (now_mono - last_infer_ts) >= 0.03:
+                            last_infer_ts = now_mono
+                            infer_rgb = cv2.cvtColor(cv2.resize(flipped, (480, 360)), cv2.COLOR_BGR2RGB)
+                            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=infer_rgb)
+                            now_ms = int(now_mono * 1000)
+                            timestamp_ms = max(last_timestamp_ms + 1, now_ms)
+                            last_timestamp_ms = timestamp_ms
+                            try:
+                                landmarker.detect_async(mp_image, timestamp_ms)
+                            except Exception:
+                                pass
 
-                        results = landmarker.detect_for_video(mp_image, timestamp_ms)
-                        image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+                        with latest_result_lock:
+                            res_seq = latest_result_state["seq"]
+                            results = latest_result_state["result"]
 
-                        if results.hand_landmarks:
-                            status_txt, active_gesture = self._process_gestures(results, handmajor, handminor)
-                            for hand_landmarks in results.hand_landmarks:
+                        image = flipped
+                        if results is not None and results.hand_landmarks:
+                            if res_seq != last_processed_seq:
+                                last_processed_seq = res_seq
+                                status_txt, active_gesture, auth_idx = self._process_gestures(results, handmajor, handminor)
+                            for idx, hand_landmarks in enumerate(results.hand_landmarks):
+                                is_unauth = (self.session_manager is not None and self.session_manager.state != "SCANNING" and idx != auth_idx)
+                                spec = mp_vision.drawing_utils.DrawingSpec(color=(0, 0, 255) if is_unauth else (0, 220, 80), thickness=2, circle_radius=2)
                                 mp_vision.drawing_utils.draw_landmarks(
                                     image,
                                     hand_landmarks,
                                     mp_vision.HandLandmarksConnections.HAND_CONNECTIONS,
+                                    landmark_drawing_spec=spec,
+                                    connection_drawing_spec=spec,
                                 )
+                                if is_unauth:
+                                    h_img, w_img = image.shape[:2]
+                                    lm9 = hand_landmarks[9]
+                                    cv2.putText(image, "IGNORED", (int(lm9.x * w_img) - 30, int(lm9.y * h_img)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
                         else:
-                            Controller.prev_hand = None
-                            status_txt, active_gesture = "No Hand", None
-                        display_frame = GestureController._render_with_sidebar(image, status_txt, active_gesture)
-                        cv2.imshow('GestureFlow - Gesture Controller', display_frame)
-                        if cv2.waitKey(5) & 0xFF == 13:
-                            break
+                            if res_seq != last_processed_seq:
+                                last_processed_seq = res_seq
+                                if self.session_manager is not None:
+                                    _, _, status_txt = self.session_manager.process_frame_hands([])
+                                else:
+                                    status_txt = "No Hand"
+                                Controller.release_active_inputs()
+                                active_gesture = None
+                                auth_idx = None
+
+                        GestureController._publish_live_frame(image, status_txt, active_gesture)
+                        if self.show_window:
+                            display_frame = GestureController._render_with_sidebar(image, status_txt, active_gesture)
+                            cv2.imshow('GestureFlow - Gesture Controller', display_frame)
+                            if cv2.waitKey(1) & 0xFF == 13:
+                                break
+        except KeyboardInterrupt:
+            print("\nInterrupted by user (Ctrl+C). Closing GestureController...")
         finally:
+            Controller.release_active_inputs()
             GestureController.gc_mode = 0
             if GestureController.cap is not None:
                 GestureController.cap.release()
-            cv2.destroyAllWindows()
+            if self.show_window:
+                cv2.destroyAllWindows()
 
 if __name__ == '__main__':
+    from desktop_overlay import DesktopMenuOverlay
+    overlay = DesktopMenuOverlay()
+    overlay.start()
     gc1 = GestureController()
-    gc1.start()
+    try:
+        gc1.start()
+    except KeyboardInterrupt:
+        GestureController.gc_mode = 0
+    finally:
+        overlay.stop()

@@ -1,42 +1,162 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>GestureFlow</title>
+    <meta charset="UTF-8">
+    <title>GestureFlow — Multimodal Navigation</title>
     <script type="text/javascript" src="/eel.js"></script>
     <link rel="stylesheet" type="text/css" href="css/jquery.convform.css">
 </head>
 <body>
-    <!-- header -->
-    <header>
-        <div class = "header-wrapper">
-          <p class="awesome">GestureFlow</p>
-            <div class = "logo">
-                <img src= "images/icon.png" alt="GestureFlow logo" width="35" height="33">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+        <div class="brand">
+            <img src="images/icon.png" alt="GestureFlow logo" width="34" height="32">
+            <div>
+                <div class="brand-title">GestureFlow</div>
+                <div class="brand-sub">A Multimodal Interface for Contact - Free Computer Navigation</div>
             </div>
+        </div>
+        <div class="session-controls">
+            <span id="statusBadge" class="badge badge-idle">LOGGED OUT</span>
+            <span id="sessionMeta" class="session-meta"></span>
+            <button id="rescanBtn" class="btn btn-secondary hidden" type="button">Re-scan Hand</button>
+            <button id="logoutBtn" class="btn btn-danger hidden" type="button">Logout</button>
         </div>
     </header>
-    <!-- ChatBot -->
-    <div class="chat_icon">
-        <i class="fa fa-comments" aria-hidden="true"></i>
-    </div>
 
-    <div class="chat_box">
-        
-            <div class="conv-form-wrapper" style="height:auto;">
-                <div id="messages" style="overflow-y:auto;height:400px;">
-                    </br></br>                    
+    <!-- Stage 1: Login Gate -->
+    <main id="loginView" class="login-wrapper">
+        <div class="login-card">
+            <h2>Classroom Session Login</h2>
+            <p class="muted">Log in to scan your primary hand. GestureFlow locks onto your hand until logout to prevent unauthorized class control.</p>
+            <form id="loginForm">
+                <label for="loginUsername">Username</label>
+                <input id="loginUsername" type="text" placeholder="Enter username" autocomplete="username" required>
+
+                <label for="loginPassword">Password</label>
+                <input id="loginPassword" type="password" placeholder="Enter password" autocomplete="current-password" required>
+
+                <div id="loginError" class="error-msg hidden"></div>
+                <button type="submit" class="btn btn-primary btn-full">Login &amp; Start Primary Hand Scan</button>
+            </form>
+            <div class="demo-creds">
+                <strong>Pre-configured Accounts:</strong>
+                <span><code>trainer</code> / <code>trainer123</code></span> &bull;
+                <span><code>student1</code> / <code>student123</code></span> &bull;
+                <span><code>admin</code> / <code>gestureflow</code></span>
+            </div>
+        </div>
+    </main>
+
+    <!-- Stage 2 & 3: Hand Scan + Active Locked Session Dashboard -->
+    <main id="dashboardView" class="dashboard hidden">
+        <!-- Left Column: Live Camera + Scan / Lock Monitor -->
+        <section class="panel camera-panel">
+            <div class="panel-header">
+                <h3>Live Hand Monitor</h3>
+                <span id="camStatePill" class="pill">Initializing...</span>
+            </div>
+
+            <!-- Scanning Banner -->
+            <div id="scanBanner" class="alert alert-scan hidden">
+                <div class="alert-title">Primary Hand Scan in Progress (<span id="scanPct">0%</span>)</div>
+                <div class="progress-track">
+                    <div id="scanBar" class="progress-fill" style="width: 0%;"></div>
+                </div>
+                <small>Hold ONE hand steadily inside the camera frame to bind your biometric hand signature.</small>
+            </div>
+
+            <!-- Unauthorized Lockout Banner -->
+            <div id="lockBanner" class="alert alert-danger hidden">
+                <div class="alert-title">UNAUTHORIZED HAND DETECTED — SESSION LOCKED</div>
+                <small>Controls are paused to prevent misuse. Show the enrolled primary hand to resume.</small>
+            </div>
+
+            <div class="video-frame">
+                <img id="cameraFeed" alt="Live camera stream" />
+                <div id="cameraPlaceholder" class="video-placeholder">Waiting for webcam frames...</div>
+            </div>
+
+            <div class="telemetry-grid">
+                <div class="stat-box">
+                    <div class="stat-label">Enrolled Hand</div>
+                    <div id="statHand" class="stat-value">-</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Active Gesture</div>
+                    <div id="statGesture" class="stat-value">NONE</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Action</div>
+                    <div id="statAction" class="stat-value">Idle</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Reloads (Rock)</div>
+                    <div id="statReloads" class="stat-value">0</div>
                 </div>
             </div>
-            
-            <div id="convForm" class="convFormDynamic" style="height:50px;position:absolute;left:10px;bottom:0px;margin:5px;">
-                <div class="options dragscroll"></div>
-                <input type="text" id="userInput" placeholder="Type 'gestureflow ...' command" class="userInputDynamic" style="margin: 7px 7.575px 7px 10px; width: 219px; height: 24px;">
-                <button id="userInputButton" type="button" class="submit" style="margin-top:9px">▶</button>
-                <span class="clear"></span>
-            </div>
+        </section>
 
+        <!-- Middle Column: Pattern -> Action Guide + Audit Log -->
+        <section class="panel guide-panel">
+            <div class="panel-header">
+                <h3>Pattern &rarr; Action Guide</h3>
+                <span id="armedPill" class="pill">Clicks: OFF</span>
+            </div>
+            <ul id="gestureGuideList" class="guide-list">
+                <li data-gesture="V_GEST"><span>V-Sign (2 spread)</span><strong>Move Cursor</strong></li>
+                <li data-gesture="MID"><span>Middle Up (from V)</span><strong>Left Click</strong></li>
+                <li data-gesture="INDEX"><span>Index Up (from V)</span><strong>Right Click</strong></li>
+                <li data-gesture="TWO_FINGER_CLOSED"><span>2 Fingers Closed</span><strong>Double Click</strong></li>
+                <li data-gesture="FIST"><span>Closed Fist</span><strong>Drag &amp; Drop</strong></li>
+                <li data-gesture="OK_RELOAD"><span>Index+Pinky (Rock)</span><strong>Reload (Ctrl+R)</strong></li>
+                <li data-gesture="PINCH_MINOR"><span>2-Hand Left Pinch</span><strong>Scroll V / H</strong></li>
+                <li data-gesture="PINCH_MAJOR"><span>Pinch + Move (Y/X)</span><strong>Volume / Bright</strong></li>
+                <li data-gesture="PALM"><span>Open Palm</span><strong>Neutral / Pause</strong></li>
+            </ul>
+
+            <div class="panel-header sub-header">
+                <h3>Session Security Log</h3>
+            </div>
+            <div id="tamperLog" class="tamper-log"></div>
+        </section>
+
+        <!-- Right Column: Voice & Chat Assistant -->
+        <section class="panel chat-panel">
+            <div class="panel-header">
+                <h3>Voice &amp; Chat Assistant</h3>
+                <span id="micPill" class="pill">Mic: Checking</span>
+            </div>
+            <div class="conv-form-wrapper">
+                <div id="messages"></div>
+            </div>
+            <div class="quick-cmds">
+                <button type="button" class="chip" data-cmd="gestureflow reload">Reload</button>
+                <button type="button" class="chip" data-cmd="gestureflow time">Time</button>
+                <button type="button" class="chip" data-cmd="gestureflow list">List C:</button>
+                <button type="button" class="chip" data-cmd="gestureflow what is your name">Identity</button>
+            </div>
+            <div id="convForm" class="convFormDynamic">
+                <input type="text" id="userInput" placeholder="Say or type 'gestureflow ...'" class="userInputDynamic">
+                <button id="userInputButton" type="button" class="submit">&#9654;</button>
+            </div>
+        </section>
+    </main>
+
+    <!-- Password Modal for Logout / Re-scan -->
+    <div id="authModal" class="modal-backdrop hidden">
+        <div class="modal-card">
+            <h3 id="modalTitle">Confirm Password</h3>
+            <p id="modalDesc" class="muted">Enter your account password to confirm.</p>
+            <input id="modalPassword" type="password" placeholder="Account password">
+            <div id="modalError" class="error-msg hidden"></div>
+            <div class="modal-actions">
+                <button id="modalCancel" class="btn btn-secondary" type="button">Cancel</button>
+                <button id="modalConfirm" class="btn btn-danger" type="button">Confirm</button>
+            </div>
         </div>
-    
-</body>
+    </div>
+
     <script type="text/javascript" src="js/main.js"></script>
+</body>
 </html>

@@ -10,14 +10,17 @@ import time
 import webbrowser
 import datetime
 from pynput.keyboard import Key, Controller
+import pyautogui
 import sys
 import os
+import signal
 from os import listdir
 from os.path import isfile, join
 from urllib.parse import quote_plus
 import Gesture_Controller
 #import Gesture_Controller_Gloved as Gesture_Controller
 import app
+from desktop_overlay import DesktopMenuOverlay
 from threading import Thread
 
 
@@ -124,6 +127,32 @@ except Exception as mic_err:
     print(f"Microphone unavailable ({mic_err}); using chat text input only.")
     mic_available = False
 
+app.ChatBot.mic_available = mic_available
+
+
+def _start_session_camera():
+    """Starts the hand-locked GestureController stream for the logged-in browser session."""
+    if Gesture_Controller.GestureController.gc_mode:
+        return
+    gc = Gesture_Controller.GestureController(
+        session_manager=app.ChatBot.session_manager,
+        show_window=False,
+    )
+    if Gesture_Controller.GestureController.gc_mode:
+        t = Thread(target=gc.start, daemon=True)
+        t.start()
+    else:
+        reply("Unable to access webcam for hand scan.")
+
+
+def _stop_session_camera():
+    """Stops the GestureController loop on logout."""
+    Gesture_Controller.GestureController.gc_mode = 0
+
+
+app.ChatBot.on_login_callback = _start_session_camera
+app.ChatBot.on_logout_callback = _stop_session_camera
+
 
 # Audio to String
 def record_audio(timeout=0.6):
@@ -153,6 +182,25 @@ def respond(voice_data):
     print(voice_data)
     app.ChatBot.addUserMsg(voice_data)
     voice_data = voice_data.replace('gestureflow', '').strip()
+
+    # Exit always allowed on window close or explicit terminate
+    if ('exit' in voice_data) or ('terminate' in voice_data):
+        if Gesture_Controller.GestureController.gc_mode:
+            Gesture_Controller.GestureController.gc_mode = 0
+        app.ChatBot.close()
+        sys.exit()
+
+    # Enforce login + primary hand scan + active hand lock before running commands
+    sess_state = app.ChatBot.session_manager.state
+    if sess_state == "LOGGED_OUT":
+        reply("Please log in through the GestureFlow browser window first.")
+        return
+    elif sess_state == "SCANNING":
+        reply("Please finish scanning your primary hand in front of the camera first.")
+        return
+    elif sess_state == "LOCKED":
+        reply("Session is locked due to an unauthorized hand. Show your enrolled hand to continue.")
+        return
 
     if is_awake==False:
         if 'wake up' in voice_data:
@@ -204,23 +252,21 @@ def respond(voice_data):
         reply("Good bye Sir! Have a nice day.")
         is_awake = False
 
-    elif ('exit' in voice_data) or ('terminate' in voice_data):
-        if Gesture_Controller.GestureController.gc_mode:
-            Gesture_Controller.GestureController.gc_mode = 0
-        app.ChatBot.close()
-        #sys.exit() always raises SystemExit, Handle it in main loop
-        sys.exit()
-        
-    
+    elif 'logout' in voice_data or 'log out' in voice_data:
+        reply("Please enter your password in the Logout button to end this locked session.")
+
     # DYNAMIC CONTROLS
+    elif 'reload' in voice_data or 'refresh' in voice_data:
+        pyautogui.hotkey('ctrl', 'r')
+        app.ChatBot.session_manager.record_reload()
+        reply('Reloading')
+
     elif 'launch gesture recognition' in voice_data:
         if Gesture_Controller.GestureController.gc_mode:
             reply('Gesture recognition is already active')
         else:
-            gc = Gesture_Controller.GestureController()
+            _start_session_camera()
             if Gesture_Controller.GestureController.gc_mode:
-                t = Thread(target=gc.start, daemon=True)
-                t.start()
                 reply('Launched Successfully')
             else:
                 reply('Unable to access webcam')
@@ -312,36 +358,98 @@ def respond(voice_data):
         reply('I am not functioned to do this !')
 
 # ------------------Driver Code--------------------
+def _voice_listener_worker():
+    """Keeps a single mic stream open while session is ACTIVE instead of reopening every 0.6s."""
+    while True:
+        if not mic_available or app.ChatBot.session_manager.state != "ACTIVE":
+            time.sleep(0.25)
+            continue
+        try:
+            with _open_microphone() as source:
+                r.pause_threshold = 0.8
+                while app.ChatBot.session_manager.state == "ACTIVE":
+                    try:
+                        audio = r.listen(source, timeout=0.8, phrase_time_limit=5)
+                        voice_data = r.recognize_google(audio).lower()
+                        if 'gestureflow' in voice_data:
+                            app.ChatBot.userinputQueue.put(voice_data)
+                    except sr.WaitTimeoutError:
+                        continue
+                    except sr.UnknownValueError:
+                        continue
+                    except sr.RequestError:
+                        time.sleep(1.0)
+        except Exception as exc:
+            print(f"Voice listener paused: {exc}")
+            time.sleep(1.0)
+
+
+_desktop_overlay = None
+
+
+def _shutdown():
+    """Stops gesture tracking, desktop overlay, and browser UI cleanly."""
+    Gesture_Controller.GestureController.gc_mode = 0
+    if _desktop_overlay is not None:
+        _desktop_overlay.stop()
+    app.ChatBot.close()
+
+
 def main():
+    global _desktop_overlay
+    stop_requested = False
+
+    def _on_sigint(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        _shutdown()
+
+    signal.signal(signal.SIGINT, _on_sigint)
+
+    _desktop_overlay = DesktopMenuOverlay(session_manager=app.ChatBot.session_manager)
+    _desktop_overlay.start()
+
     t1 = Thread(target=app.ChatBot.start, daemon=True)
     t1.start()
 
     # Lock main thread until Chatbot has started or failed
-    while not app.ChatBot.started and not app.ChatBot.start_failed:
+    while not stop_requested and not app.ChatBot.started and not app.ChatBot.start_failed:
         time.sleep(0.2)
+
+    if stop_requested:
+        _shutdown()
+        return
 
     if app.ChatBot.start_failed:
         print("Warning: Chat UI failed to launch; running in console/voice mode.")
 
-    wish()
-    while True:
-        if app.ChatBot.isUserInput():
-            # take input from GUI
-            voice_data = app.ChatBot.popUserInput()
-        else:
-            # take input from Voice
-            voice_data = record_audio()
+    if mic_available:
+        t_voice = Thread(target=_voice_listener_worker, daemon=True)
+        t_voice.start()
 
-        # process voice_data
-        if 'gestureflow' in voice_data:
+    wish()
+    try:
+        while not stop_requested:
             try:
-                # Handle sys.exit()
-                respond(voice_data)
-            except SystemExit:
-                reply("Exit Successfull")
-                break
-            except Exception as exc:
-                print(f"Error handling command: {exc}")
+                # Timeout lets Windows Python deliver Ctrl+C (SIGINT) promptly
+                voice_data = app.ChatBot.popUserInput(timeout=0.2)
+            except app.Empty:
+                continue
+
+            if 'gestureflow' in voice_data:
+                try:
+                    respond(voice_data)
+                except SystemExit:
+                    reply("Exit Successfull")
+                    break
+                except Exception as exc:
+                    print(f"Error handling command: {exc}")
+    except KeyboardInterrupt:
+        print("\nInterrupted by user (Ctrl+C). Exiting GestureFlow...")
+    finally:
+        _shutdown()
+        time.sleep(0.2)
+        os._exit(0)
 
 
 if __name__ == '__main__':
